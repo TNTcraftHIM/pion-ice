@@ -82,7 +82,7 @@ func TestMuxAgentPreservesPrecreatedConn(t *testing.T) {
 
 	require.NoError(t, agent.Restart("restarted-ufrag", ""))
 	mux.mu.Lock()
-	_, exists := mux.getConn(ufrag, false)
+	_, exists := mux.registrations[muxRegistration{ufrag: ufrag}]
 	mux.mu.Unlock()
 	require.False(t, exists, "an explicit restart must remove the old ufrag's routing")
 }

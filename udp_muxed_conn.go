@@ -27,6 +27,7 @@ type udpMuxedConnParams struct {
 // udpMuxedConn represents a logical packet conn for a single remote as identified by ufrag.
 type udpMuxedConn struct {
 	params *udpMuxedConnParams
+	local  muxLocal
 	// Remote addresses that we have sent to on this conn
 	addresses []netip.AddrPort
 
@@ -158,6 +159,9 @@ func (c *udpMuxedConn) WriteTo(buf []byte, rAddr net.Addr) (n int, err error) {
 	}
 	c.registerAddress(canonicalAddrPort(addrPort))
 
+	if c.local.addr.IsValid() {
+		return c.params.Mux.writeToUDPAddrPort(buf, addrPort, c.local)
+	}
 	return c.params.Mux.writeTo(buf, rAddr)
 }
 
@@ -173,7 +177,7 @@ func (c *udpMuxedConn) WriteToAddrPort(buf []byte, rAddr netip.AddrPort) (n int,
 	}
 	c.registerAddress(canonicalAddrPort(rAddr))
 
-	return c.params.Mux.writeToUDPAddrPort(buf, rAddr)
+	return c.params.Mux.writeToUDPAddrPort(buf, rAddr, c.local)
 }
 
 // registerAddress registers addr with the mux the first time this conn

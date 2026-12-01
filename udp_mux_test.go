@@ -639,7 +639,7 @@ func TestUDPMuxDefault_registerConnForAddress_ClosedMuxEarlyReturn(t *testing.T)
 	after := len(udpMux.addressMap)
 
 	require.Equal(t, before, after)
-	_, exists := udpMux.addressMap[addr]
+	_, exists := udpMux.addressMap[muxRoute{remote: addr}]
 	require.False(t, exists)
 }
 
@@ -659,7 +659,7 @@ func TestUDPMuxDefault_registerConnForAddress_ReplacesExisting(t *testing.T) {
 	existing := secondTestMuxedConn(t, 64)
 	existing.addresses = []netip.AddrPort{ipAddr}
 	udpMux.addressMapMu.Lock()
-	udpMux.addressMap[ipAddr] = existing
+	udpMux.addressMap[muxRoute{remote: ipAddr}] = existing
 	udpMux.addressMapMu.Unlock()
 
 	// new conn should replace existing mapping and cause removeAddress on the old one.
@@ -668,7 +668,7 @@ func TestUDPMuxDefault_registerConnForAddress_ReplacesExisting(t *testing.T) {
 
 	// map should now point to newConn.
 	udpMux.addressMapMu.RLock()
-	mapped := udpMux.addressMap[ipAddr]
+	mapped := udpMux.addressMap[muxRoute{remote: ipAddr}]
 	udpMux.addressMapMu.RUnlock()
 	require.Equal(t, newConn, mapped)
 
@@ -1258,4 +1258,22 @@ func TestNewUDPMuxDefault_UnspecifiedAddr_AutoInitNet(t *testing.T) {
 		require.True(t, ok, "returned listen address must be *net.UDPAddr")
 		require.Equal(t, wantPort, ua.Port, "listen addresses should reuse the same UDP port")
 	}
+}
+
+func TestUDPMuxScopedLocalEndpoint(t *testing.T) {
+	ifaces, err := net.Interfaces()
+	require.NoError(t, err)
+	require.NotEmpty(t, ifaces)
+	iface := ifaces[0]
+	address := netip.MustParseAddr("fe80::1")
+	registered, err := localMuxAddress(netip.AddrPortFrom(address.WithZone(iface.Name), 4790), 0)
+	require.NoError(t, err)
+	incoming, err := localMuxAddress(netip.AddrPortFrom(address.WithZone(iface.Name), 4790), iface.Index)
+	require.NoError(t, err)
+	require.Equal(t, registered, incoming)
+	require.Empty(t, incoming.addr.Addr().Zone())
+	require.Equal(t, iface.Index, incoming.ifIndex)
+	other, err := localMuxAddress(netip.AddrPortFrom(address, 4790), iface.Index+1)
+	require.NoError(t, err)
+	require.NotEqual(t, incoming, other)
 }

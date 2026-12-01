@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,6 +31,55 @@ type UDPMux interface {
 	GetListenAddresses() []net.Addr
 }
 
+// A packet-info capable socket retains both transport addresses on a wildcard bind.
+type udpEndpoints interface {
+	ReadFromToUDPAddrPort([]byte) (int, netip.AddrPort, netip.AddrPort, int, error)
+	WriteToFromUDPAddrPort([]byte, netip.AddrPort, netip.AddrPort, int) (int, error)
+}
+
+// IPv6 link-local addresses need an interface index to identify the transport.
+type muxLocal struct {
+	addr    netip.AddrPort
+	ifIndex int
+}
+
+// A registration may carry a zone name. Packet information already supplies its
+// interface index. Store either representation once, outside the IP address.
+func localMuxAddress(endpoint netip.AddrPort, ifIndex int) (muxLocal, error) {
+	if !endpoint.IsValid() {
+		return muxLocal{}, errInvalidAddress
+	}
+	ip := endpoint.Addr().Unmap()
+	if ip.IsUnspecified() {
+		return muxLocal{}, nil
+	}
+	if !isIPv6LinkLocal(ip) {
+		ifIndex = 0
+	} else if ifIndex == 0 && ip.Zone() != "" {
+		index, err := strconv.Atoi(ip.Zone())
+		if err != nil {
+			intf, err := net.InterfaceByName(ip.Zone())
+			if err != nil {
+				return muxLocal{}, errInvalidAddress
+			}
+			index = intf.Index
+		}
+		ifIndex = index
+	}
+	return muxLocal{addr: netip.AddrPortFrom(ip.WithZone(""), endpoint.Port()), ifIndex: ifIndex}, nil
+}
+
+type muxRoute struct {
+	local  muxLocal
+	remote netip.AddrPort
+}
+
+type muxRegistration struct {
+	ufrag string
+	ipv6  bool
+	local muxLocal
+}
+
 // UDPMuxDefault is an implementation of the interface.
 type UDPMuxDefault struct {
 	params UDPMuxParams
@@ -37,11 +87,11 @@ type UDPMuxDefault struct {
 	closedChan chan struct{}
 	closeOnce  sync.Once
 
-	// connsIPv4 and connsIPv6 are maps of all udpMuxedConn indexed by ufrag|network|candidateType
-	connsIPv4, connsIPv6 map[string]*udpMuxedConn
+	registrations map[muxRegistration]*udpMuxedConn
+	endpoints     udpEndpoints
 
 	addressMapMu sync.RWMutex
-	addressMap   map[netip.AddrPort]*udpMuxedConn
+	addressMap   map[muxRoute]*udpMuxedConn
 
 	// Pool of buffers used to queue packets for muxed connections.
 	bufferPool *sync.Pool
@@ -113,7 +163,9 @@ func newUDPMuxDefault(params UDPMuxParams) *UDPMuxDefault {
 		// For unspecified addresses, the correct behavior is to return errListenUnspecified, but
 		// it will break the applications that are already using unspecified UDP connection
 		// with UDPMuxDefault, so print a warn log.
-		params.Logger.Warn("UDPMuxDefault should not listening on unspecified address, use NewMultiUDPMuxFromPort instead")
+		if _, addressed := params.UDPConn.(udpEndpoints); !addressed {
+			params.Logger.Warn("UDPMuxDefault should not listen on an unspecified address without packet information; use NewMultiUDPMuxFromPort instead")
+		}
 		isUnspecified = true
 		if params.Net == nil {
 			var err error
@@ -125,10 +177,9 @@ func newUDPMuxDefault(params UDPMuxParams) *UDPMuxDefault {
 	params.UDPConnString = params.UDPConn.LocalAddr().String()
 
 	mux := &UDPMuxDefault{
-		addressMap:      map[netip.AddrPort]*udpMuxedConn{},
+		addressMap:      map[muxRoute]*udpMuxedConn{},
 		params:          params,
-		connsIPv4:       make(map[string]*udpMuxedConn),
-		connsIPv6:       make(map[string]*udpMuxedConn),
+		registrations:   make(map[muxRegistration]*udpMuxedConn),
 		closedChan:      make(chan struct{}, 1),
 		writeAbortGrace: 5 * time.Second,
 		writeAborts:     make(map[*atomic.Int32]time.Time),
@@ -139,6 +190,9 @@ func newUDPMuxDefault(params UDPMuxParams) *UDPMuxDefault {
 			},
 		},
 		isUnspecified: isUnspecified,
+	}
+	if isUnspecified {
+		mux.endpoints, _ = params.UDPConn.(udpEndpoints)
 	}
 	mux.addrPortConn = asAddrPortReaderWriter(params.UDPConn)
 
@@ -213,24 +267,39 @@ func (m *UDPMuxDefault) GetConn(ufrag string, addr net.Addr) (net.PacketConn, er
 		return nil, io.ErrClosedPipe
 	}
 
-	muxedConn, ok := m.getConn(ufrag, isIPv6)
-	if !ok {
-		muxedConn = m.createMuxedConn(ufrag)
-		go func() {
-			<-muxedConn.CloseChannel()
-			m.RemoveConnByUfrag(ufrag)
-		}()
-
-		if isIPv6 {
-			m.connsIPv6[ufrag] = muxedConn
-		} else {
-			m.connsIPv4[ufrag] = muxedConn
+	key := muxRegistration{ufrag: ufrag, ipv6: isIPv6}
+	if m.endpoints != nil {
+		udp, ok := addr.(*net.UDPAddr)
+		if !ok {
+			return nil, errInvalidAddress
+		}
+		var err error
+		key.local, err = localMuxAddress(udp.AddrPort(), 0)
+		if err != nil {
+			return nil, err
 		}
 	}
-
+	muxedConn, ok := m.registrations[key]
+	if !ok {
+		muxedConn = m.createMuxedConn(ufrag)
+		muxedConn.local = key.local
+		if key.local.addr.IsValid() {
+			muxedConn.params.LocalAddr = addr
+		}
+		m.registrations[key] = muxedConn
+		go func() {
+			<-muxedConn.CloseChannel()
+			m.mu.Lock()
+			if m.registrations[key] == muxedConn {
+				delete(m.registrations, key)
+				m.forgetRoutes(muxedConn)
+			}
+			m.mu.Unlock()
+		}()
+	}
 	// Preserve netip.AddrPort I/O only when the underlying connection supports
 	// both methods.
-	if m.addrPortConn != nil {
+	if m.addrPortConn != nil || m.endpoints != nil {
 		return newSharedAddrPortConn(muxedConn, &muxedConn.refs), nil
 	}
 
@@ -239,32 +308,23 @@ func (m *UDPMuxDefault) GetConn(ufrag string, addr net.Addr) (net.PacketConn, er
 
 // RemoveConnByUfrag stops and removes the muxed packet connection.
 func (m *UDPMuxDefault) RemoveConnByUfrag(ufrag string) {
-	removedConns := make([]*udpMuxedConn, 0, 2)
-
-	// Keep lock section small to avoid deadlock with conn lock.
 	m.mu.Lock()
-	if c, ok := m.connsIPv4[ufrag]; ok {
-		delete(m.connsIPv4, ufrag)
-		removedConns = append(removedConns, c)
+	defer m.mu.Unlock()
+	for key, c := range m.registrations {
+		if key.ufrag == ufrag {
+			delete(m.registrations, key)
+			m.forgetRoutes(c)
+		}
 	}
-	if c, ok := m.connsIPv6[ufrag]; ok {
-		delete(m.connsIPv6, ufrag)
-		removedConns = append(removedConns, c)
-	}
-	m.mu.Unlock()
+}
 
-	if len(removedConns) == 0 {
-		// No need to lock if no connection was found.
-		return
-	}
-
+func (m *UDPMuxDefault) forgetRoutes(c *udpMuxedConn) {
 	m.addressMapMu.Lock()
 	defer m.addressMapMu.Unlock()
-
-	for _, c := range removedConns {
-		addresses := c.getAddresses()
-		for _, addr := range addresses {
-			delete(m.addressMap, addr)
+	for _, r := range c.getAddresses() {
+		k := muxRoute{local: c.local, remote: r}
+		if m.addressMap[k] == c {
+			delete(m.addressMap, k)
 		}
 	}
 }
@@ -286,15 +346,10 @@ func (m *UDPMuxDefault) Close() error {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 
-		for _, c := range m.connsIPv4 {
+		for _, c := range m.registrations {
 			_ = c.Close()
 		}
-		for _, c := range m.connsIPv6 {
-			_ = c.Close()
-		}
-
-		m.connsIPv4 = make(map[string]*udpMuxedConn)
-		m.connsIPv6 = make(map[string]*udpMuxedConn)
+		clear(m.registrations)
 
 		close(m.closedChan)
 		if m.writeAbortTimer != nil {
@@ -317,8 +372,8 @@ func (m *UDPMuxDefault) writeTo(buf []byte, rAddr net.Addr) (n int, err error) {
 // this method when the underlying connection supports netip.AddrPort
 // reads and writes, otherwise an extra allocation occurs in the writeTo
 // fallback.
-func (m *UDPMuxDefault) writeToUDPAddrPort(buf []byte, rAddr netip.AddrPort) (n int, err error) {
-	if m.addrPortConn == nil {
+func (m *UDPMuxDefault) writeToUDPAddrPort(buf []byte, rAddr netip.AddrPort, local muxLocal) (n int, err error) {
+	if m.addrPortConn == nil && m.endpoints == nil {
 		// GetConn does not expose netip.AddrPort writes in this case.
 		// This fallback only exists for defensive purposes and is not
 		// expected to be called, so the extra allocation here is not
@@ -334,6 +389,9 @@ func (m *UDPMuxDefault) writeToUDPAddrPort(buf []byte, rAddr netip.AddrPort) (n 
 		err = m.finishWrite(err)
 	}()
 
+	if m.endpoints != nil {
+		return m.endpoints.WriteToFromUDPAddrPort(buf, rAddr, local.addr, local.ifIndex)
+	}
 	return m.addrPortConn.WriteToAddrPort(buf, rAddr)
 }
 
@@ -542,11 +600,12 @@ func (m *UDPMuxDefault) registerConnForAddress(conn *udpMuxedConn, addr netip.Ad
 	m.addressMapMu.Lock()
 	defer m.addressMapMu.Unlock()
 
-	existing, ok := m.addressMap[addr]
+	key := muxRoute{conn.local, addr}
+	existing, ok := m.addressMap[key]
 	if ok {
 		existing.removeAddress(addr)
 	}
-	m.addressMap[addr] = conn
+	m.addressMap[key] = conn
 
 	m.params.Logger.Debugf("Registered %s for %s", addr.Addr().String(), conn.params.Key)
 }
@@ -602,7 +661,25 @@ func (m *UDPMuxDefault) connWorker() { //nolint:cyclop
 
 	buf := make([]byte, receiveMTU)
 	for {
-		n, srcAddrPort, srcUDPAddr, err := m.readFromUDPConn(buf)
+		var n int
+		var srcAddrPort netip.AddrPort
+		var srcUDPAddr *net.UDPAddr
+		var err error
+		var local muxLocal
+		if m.endpoints != nil {
+			var dst netip.AddrPort
+			var idx int
+			n, srcAddrPort, dst, idx, err = m.endpoints.ReadFromToUDPAddrPort(buf)
+			if err == nil {
+				var addressErr error
+				local, addressErr = localMuxAddress(dst, idx)
+				if addressErr != nil || !local.addr.IsValid() {
+					continue
+				}
+			}
+		} else {
+			n, srcAddrPort, srcUDPAddr, err = m.readFromUDPConn(buf)
+		}
 		if m.IsClosed() {
 			return
 		} else if err != nil {
@@ -623,9 +700,13 @@ func (m *UDPMuxDefault) connWorker() { //nolint:cyclop
 		srcAddr := canonicalAddrPort(srcAddrPort)
 
 		// If we have already seen this address dispatch to the appropriate destination
-		m.addressMapMu.Lock()
-		destinationConn := m.addressMap[srcAddr]
-		m.addressMapMu.Unlock()
+		m.addressMapMu.RLock()
+		destinationConn := m.addressMap[muxRoute{local, srcAddr}]
+		if destinationConn == nil && local.addr.IsValid() {
+			// An unbound discovery registration uses the kernel-selected local address.
+			destinationConn = m.addressMap[muxRoute{remote: srcAddr}]
+		}
+		m.addressMapMu.RUnlock()
 
 		// If we haven't seen this address before but is a STUN packet lookup by ufrag
 		if destinationConn == nil && stun.IsMessage(buf[:n]) {
@@ -650,7 +731,7 @@ func (m *UDPMuxDefault) connWorker() { //nolint:cyclop
 			isIPv6 := srcAddr.Addr().Is6()
 
 			m.mu.Lock()
-			destinationConn, _ = m.getConn(ufrag, isIPv6)
+			destinationConn = m.registrations[muxRegistration{ufrag, isIPv6, local}]
 			m.mu.Unlock()
 		}
 
@@ -667,16 +748,6 @@ func (m *UDPMuxDefault) connWorker() { //nolint:cyclop
 			m.params.Logger.Errorf("Failed to write packet: %v", err)
 		}
 	}
-}
-
-func (m *UDPMuxDefault) getConn(ufrag string, isIPv6 bool) (val *udpMuxedConn, ok bool) {
-	if isIPv6 {
-		val, ok = m.connsIPv6[ufrag]
-	} else {
-		val, ok = m.connsIPv4[ufrag]
-	}
-
-	return
 }
 
 type bufferHolder struct {
